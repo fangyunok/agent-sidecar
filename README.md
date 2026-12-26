@@ -38,7 +38,9 @@ go build -o agent-sidecar ./cmd/aggregator
 ./agent-sidecar --input ../claim-studio/runs --format json > audit-report.json
 ```
 
-如果不同模型或检索策略的记录放在一起，报告会列出名称并给出整批统计。做对照实验时，把两组记录分开放置，分别运行一次。
+报告同时给出全局结果和按审核包 `strategy` 分组的结果。样例中 `agent` 的规则通过数为 1/3，`rag` 为 1/1，人工审核数合计为 1。JSON 的 `summary.by_strategy` 提供各组分母、审核数、有效计时数和延迟分位数。未提供策略的记录归入 `unspecified`。
+
+分组反映不同运行记录的分布。比较模型或检索组件时，应固定查询集、模型配置等条件，按相同用例配对后再判断变化。
 
 - **Markdown** 适合在 CI 中阅读，`--title` 自定义标题。发布前检查报告中的目录和异常路径。
 - **JSON** 包含 `header`、`scan` 和 `summary`。`scan.loaded` 可能含原始文案及修订内容，对外展示汇总数据时只提取 `summary`。

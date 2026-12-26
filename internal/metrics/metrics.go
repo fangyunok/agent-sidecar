@@ -14,6 +14,7 @@ import (
 type Summary struct {
 	RunCount        int                 `json:"run_count"`
 	StatusCounts    ingest.StatusCounts `json:"status_counts"`
+	PassedCount     int                 `json:"passed_count"`
 	PassRate        float64             `json:"pass_rate"`
 	ReviewedCount   int                 `json:"reviewed_count"`
 	RunLatency      LatencyStats        `json:"run_latency"`
@@ -23,9 +24,21 @@ type Summary struct {
 	IssuesPerRun    CountStats          `json:"issues_per_run"`
 	IssueKindCounts map[string]int      `json:"issue_kind_counts"`
 	Strategies      []string            `json:"strategies"`
+	ByStrategy      []StrategySummary   `json:"by_strategy"`
 	Products        []string            `json:"products"`
 	Models          []string            `json:"models"`
 	TimeRange       TimeRange           `json:"time_range"`
+}
+
+// StrategySummary uses all loaded runs for the rule pass rate, including
+// failures and abstentions. Only runs with a positive timing enter latency.
+type StrategySummary struct {
+	Strategy      string       `json:"strategy"`
+	RunCount      int          `json:"run_count"`
+	PassedCount   int          `json:"passed_count"`
+	PassRate      float64      `json:"pass_rate"`
+	ReviewedCount int          `json:"reviewed_count"`
+	RunLatency    LatencyStats `json:"run_latency"`
 }
 
 // TimeRange records the spread of run timestamps.
@@ -52,20 +65,30 @@ func Summarise(bundles []ingest.Bundle) Summary {
 	var issueSamples []int
 	var inputTokens []int
 	var outputTokens []int
-	strategies := make(map[string]struct{})
+	groups := make(map[string]*StrategySummary)
+	latencies := make(map[string][]int)
 	products := make(map[string]struct{})
 	models := make(map[string]struct{})
 	startedAt := make([]time.Time, 0, len(bundles))
-	var passed int
 	for _, b := range bundles {
+		name := ingest.NormaliseStrategy(b.Strategy)
+		if groups[name] == nil {
+			groups[name] = &StrategySummary{Strategy: name}
+			out.Strategies = append(out.Strategies, name)
+		}
+		group := groups[name]
+		group.RunCount++
 		if b.RevisedChecks.Passed {
-			passed++
+			out.PassedCount++
+			group.PassedCount++
 		}
 		if b.Reviewed {
 			out.ReviewedCount++
+			group.ReviewedCount++
 		}
 		if b.DurationMS > 0 {
 			runLatencySamples = append(runLatencySamples, b.DurationMS)
+			latencies[name] = append(latencies[name], b.DurationMS)
 		}
 		for _, step := range b.Trace {
 			if step.DurationMS != nil && *step.DurationMS > 0 {
@@ -85,24 +108,29 @@ func Summarise(bundles []ingest.Bundle) Summary {
 				outputTokens = append(outputTokens, b.Usage.OutputTokens)
 			}
 		}
-		if s := ingest.NormaliseStrategy(b.Strategy); s != "" {
-			strategies[s] = struct{}{}
-		}
 		if b.Request.ProductID != "" {
 			products[b.Request.ProductID] = struct{}{}
 		}
 		if b.Model != "" {
 			models[b.Model] = struct{}{}
 		}
-		startedAt = append(startedAt, b.StartedAt)
+		if !b.StartedAt.IsZero() {
+			startedAt = append(startedAt, b.StartedAt)
+		}
 	}
 	out.RunLatency = SummariseLatency(runLatencySamples)
 	out.StepLatency = SummariseLatency(stepLatencySamples)
 	out.CitationsPerRun = SummariseCounts(citationSamples)
 	out.IssuesPerRun = SummariseCounts(issueSamples)
 	out.Tokens = summariseTokens(inputTokens, outputTokens)
-	out.PassRate = float64(passed) / float64(out.RunCount)
-	out.Strategies = keys(strategies)
+	out.PassRate = float64(out.PassedCount) / float64(out.RunCount)
+	sort.Strings(out.Strategies)
+	for _, name := range out.Strategies {
+		group := groups[name]
+		group.PassRate = float64(group.PassedCount) / float64(group.RunCount)
+		group.RunLatency = SummariseLatency(latencies[name])
+		out.ByStrategy = append(out.ByStrategy, *group)
+	}
 	out.Products = keys(products)
 	out.Models = keys(models)
 	if len(startedAt) > 0 {

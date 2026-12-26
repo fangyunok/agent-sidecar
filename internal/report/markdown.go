@@ -37,6 +37,7 @@ func WriteMarkdown(w io.Writer, scan ingest.ScanReport, summary metrics.Summary,
 	fmt.Fprintf(w, "# %s\n\n", opts.Title)
 	fmt.Fprintf(w, "_generated %s · root=`%s`_\n\n", now, scan.RootPath)
 	writeSnapshot(w, summary)
+	writeStrategies(w, summary.ByStrategy)
 	writeLatency(w, summary)
 	writeTokens(w, summary)
 	writeCitations(w, summary)
@@ -86,14 +87,37 @@ func writeSnapshot(w io.Writer, s metrics.Summary) {
 		counts = append(counts, fmt.Sprintf("`other`=%d", s.StatusCounts.Other))
 	}
 	fmt.Fprintf(w, "- Status mix: %s\n", strings.Join(counts, " · "))
-	fmt.Fprintf(w, "- Pass rate: **%.1f%%** (%d reviewed / %d total)\n",
-		s.PassRate*100, s.ReviewedCount, s.RunCount)
+	fmt.Fprintf(w, "- Rule pass rate: **%.1f%%** (%d passed / %d total)\n",
+		s.PassRate*100, s.PassedCount, s.RunCount)
+	fmt.Fprintf(w, "- Human reviewed: %d / %d\n", s.ReviewedCount, s.RunCount)
 	if !s.TimeRange.Start.IsZero() {
 		fmt.Fprintf(w, "- Span: `%s` → `%s` (%s)\n",
 			s.TimeRange.Start.Format(time.RFC3339),
 			s.TimeRange.End.Format(time.RFC3339),
 			formatSpan(s.TimeRange.SpanMS),
 		)
+	}
+	fmt.Fprintln(w)
+}
+
+func writeStrategies(w io.Writer, groups []metrics.StrategySummary) {
+	if len(groups) == 0 {
+		return
+	}
+	fmt.Fprintln(w, "## By strategy")
+	fmt.Fprintln(w, "\n| Strategy | Rules passed | Pass rate | Reviewed | Timed | P50 | P99 |")
+	fmt.Fprintln(w, "| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+	escape := strings.NewReplacer("|", "\\|", "\r", " ", "\n", " ", "<", "&lt;", ">", "&gt;")
+	for _, group := range groups {
+		lat := group.RunLatency
+		p50, p99 := "—", "—"
+		if lat.Count > 0 {
+			p50 = fmt.Sprintf("%d ms", lat.P50MS)
+			p99 = fmt.Sprintf("%d ms", lat.P99MS)
+		}
+		fmt.Fprintf(w, "| %s | %d/%d | %.1f%% | %d | %d | %s | %s |\n",
+			escape.Replace(group.Strategy), group.PassedCount, group.RunCount,
+			group.PassRate*100, group.ReviewedCount, lat.Count, p50, p99)
 	}
 	fmt.Fprintln(w)
 }
