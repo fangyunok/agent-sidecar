@@ -1,66 +1,65 @@
 # agent-sidecar
 
-Go observability sidecar for the **claim-studio** Python Agent / RAG audit pipeline. Reads the `audit_bundle.json` artifacts claim-studio already writes, computes latency / token / citation / issue aggregations, and renders a Markdown or JSON summary a CI bot can pin to a PR.
+[![CI](https://github.com/fangyunok/agent-sidecar/actions/workflows/ci.yml/badge.svg)](https://github.com/fangyunok/agent-sidecar/actions/workflows/ci.yml)
 
-- **No live LLM call.** No API key. Pure offline scan over on-disk JSON.
-- **Stdlib only.** No third-party Go dependencies.
-- **Distroless container.** ~14 MB image.
+一次审校跑慢了，整批任务的延迟有多高？有多少次运行找不到证据？**agent-sidecar** 递归读取 [Claim Studio](https://github.com/fangyunok/claim-studio) 保存的 `audit_bundle.json`，用 Go 标准库汇总延迟、Token 用量、引用和问题类型。可以离线运行，无需模型或 API 密钥。
 
-## Why it exists
+A Go CLI for turning saved audit runs into a Markdown report or structured JSON. One malformed file is reported separately so the remaining runs can still be inspected.
 
-claim-studio v0.5 emits a SHA256-bound `audit_bundle.json` after every audit (see [fangyunok/claim-studio](https://github.com/fangyunok/claim-studio)). When you have dozens of runs across strategies (BM25, vector, hybrid, rerank) and across model sizes (4B vs 14B), you want a fast, deterministic way to see which runs regressed and which improved. Claim-studio's own /healthz surfaces process-level counters; this sidecar surfaces **audit-level** metrics.
+[查看输入样例](testdata/sample_runs/01-ok-agent/audit_bundle.json) · [读取与校验](internal/ingest/ingest.go) · [聚合逻辑](internal/metrics/metrics.go) · [报告格式](internal/report/markdown.go)
 
-## Layout
+## 跑一份示例报告
 
-```
-agent-sidecar/
-├── cmd/aggregator           # CLI entrypoint
-├── internal/
-│   ├── ingest               # audit_bundle.json scan + decode
-│   ├── metrics              # P50/P90/P99 latency, token usage, citations, issues
-│   └── report               # Markdown + JSON renderers
-├── testdata/sample_runs     # 4 fixtures + 1 malformed file
-├── docs/                    # ARCHITECTURE.md, STATE.md
-├── Dockerfile               # distroless, ~14 MB
-├── Makefile                 # build / test / vet / run
-└── .github/workflows/ci.yml # Go 1.22 + 1.23 matrix
-```
-
-## Quick start
+准备 Go 1.22 或更高版本，克隆仓库后运行样例。
 
 ```bash
-make build
-./bin/agent-sidecar --input testdata/sample_runs --title "Quick start"
+git clone https://github.com/fangyunok/agent-sidecar.git
+cd agent-sidecar
+go run ./cmd/aggregator --input testdata/sample_runs --title "Audit summary"
 ```
 
-Or in CI / Docker:
+[样例目录](testdata/sample_runs)包含四次模拟运行和一个特意损坏的文件。可以用以下结果核对输出。
+
+| 指标 | 预期结果 | 如何读数 |
+| --- | --- | --- |
+| 读取结果 | 4 条有效，1 条异常 | [损坏的 JSON](testdata/sample_runs/05-malformed/audit_bundle.json) 出现在 `Ingest problems` 中，不计入分母 |
+| 运行状态 | 2 次待审核、1 次证据不足、1 次模型错误 | 保留失败的运行，便于排查 |
+| 规则通过率 | 2/4，即 50% | 统计 `revised_checks.passed`，人工审核次数由 `reviewed` 单独记录 |
+| 整次运行耗时 | P50 为 9,800 ms，P99 为 20,100 ms | [最近秩法](internal/metrics/percentile.go)取排好序的第 2 和第 4 个值 |
+| Token 用量 | 输入 5,970，输出 1,345 | 仅统计至少一项用量大于零的记录 |
+
+这四条样例用于核验计算方式。评估真实延迟分布时，请换成自己的运行目录并检查样本量。
+
+## 接入自己的审校记录
+
+```bash
+go build -o agent-sidecar ./cmd/aggregator
+./agent-sidecar --input ../claim-studio/runs --format md > audit-summary.md
+./agent-sidecar --input ../claim-studio/runs --format json > audit-report.json
+```
+
+如果不同模型或检索策略的记录放在一起，报告会列出名称并给出整批统计。做对照实验时，把两组记录分开放置，分别运行一次。
+
+- **Markdown** 适合在 CI 中阅读，`--title` 自定义标题。发布前检查报告中的目录和异常路径。
+- **JSON** 包含 `header`、`scan` 和 `summary`。`scan.loaded` 可能含原始文案及修订内容，对外展示汇总数据时只提取 `summary`。
+- **读取异常** 会记录在 `scan.problems`。需要严格校验的 CI 应检查异常列表和 `summary.run_count`，单个文件出错时命令仍可成功退出。
+
+### 统计口径
+
+`run_id` 和 `status` 必填。延迟只统计正值，步骤延迟会合并所有运行中的有效步骤。引用和问题的均值只以含 `proposal` 的记录为分母。字段定义可对照 [Go 输入结构](internal/ingest/ingest.go) 与 [Python 审核包](https://github.com/fangyunok/claim-studio/blob/main/src/growth_agent/audit.py)。
+
+### Docker 与测试
+
+容器以非 root 用户运行。下面的示例将样例目录以只读方式挂载。
 
 ```bash
 docker build -t agent-sidecar:dev .
-docker run --rm -v "$PWD/runs:/runs" agent-sidecar:dev --input /runs --format json
+docker run --rm -v "$PWD/testdata/sample_runs:/runs:ro" agent-sidecar:dev --input /runs --format json
 ```
 
-## Status (v0.1.0)
+```bash
+go test ./...
+go vet ./...
+```
 
-Done:
-
-- Discover `audit_bundle.json` recursively under `--input`.
-- Decode the full audit bundle, tolerate per-file failures.
-- Per-run aggregation: latency P50/P90/P99 (whole-run + per-step), token usage (mean / Σ / P50 / P99), pass rate, citations per run, issues per run, issue-kind breakdown.
-- Markdown and JSON output.
-- Distroless container image, ~14 MB.
-- CI matrix on Go 1.22 / 1.23 with gofmt + vet + race tests + smoke run.
-
-Roadmap (tracked in [docs/STATE.md](docs/STATE.md)):
-
-- v0.5 — anomaly detection (z-score + EWMA) over a sliding window.
-- v0.5 — Prometheus exporter on `:9095/metrics`.
-- v1.0 — integration test against real claim-studio `runs/` tree (Linux + macOS).
-
-## Data contract
-
-The sidecar mirrors the bundle shape claim-studio already emits. It does not require any upstream change. See [`internal/ingest/ingest.go`](internal/ingest/ingest.go) for the field-by-field contract.
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+[CI](.github/workflows/ci.yml) 在 Go 1.22 和 1.23 上运行竞态检测及两种输出格式的冒烟检查。另见 [Makefile](Makefile)、[架构](docs/ARCHITECTURE.md)、[后续计划](docs/STATE.md) 和 [MIT 许可证](LICENSE)。
